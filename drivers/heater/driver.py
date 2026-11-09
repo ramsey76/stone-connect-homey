@@ -38,8 +38,7 @@ class HeaterDriver(Driver):
         ) -> None:
             device = args["device"]
             minutes = args.get("minutes")
-            response = await device._send_boost(minutes)
-            await device._notify_setpoint_echo(response)
+            await device._send_boost(minutes)
 
         activate_boost.register_run_listener(on_activate_boost)
 
@@ -54,8 +53,7 @@ class HeaterDriver(Driver):
                 mode = OperationMode(mode_id)
             except ValueError:
                 raise ValueError(f"Unknown heater mode: {mode_id}")
-            response = await device.set_mode(mode)
-            await device._notify_setpoint_echo(response)
+            await device.set_mode(mode)
 
         set_heater_mode.register_run_listener(on_set_heater_mode)
 
@@ -92,6 +90,7 @@ class HeaterDriver(Driver):
             self.log(
                 f"/info raw keys={sorted(raw_info.keys()) if isinstance(raw_info, dict) else type(raw_info).__name__}"
             )
+            self.log(f"/info raw={raw_info}")
             self.log(
                 f"/info parsed: client_id={info.client_id!r} "
                 f"mac={info.mac_address!r} appliance_sn={info.appliance_sn!r} "

@@ -23,8 +23,10 @@ from typing import Any, Dict
 from homey.device import Device
 
 from stone_connect import (
+    Info,
     OperationMode,
     SetpointResponse,
+    Status,
     StoneConnectError,
     StoneConnectHeater,
     StoneConnectValidationError,
@@ -43,6 +45,11 @@ class HeaterDevice(Device):
     # temperature (which is only meaningful in MANUAL), and when boost ends.
     # Other modes are reachable via the `set_heater_mode` flow action.
     DEFAULT_ON_MODE = OperationMode.MANUAL
+
+    # Delay between a PUT /setpoint and the confirmation /status poll. The
+    # heater applies writes near-instantly on the happy path; this window lets
+    # a slow apply settle before we call it a mismatch and retry.
+    POST_WRITE_POLL_DELAY_S = 0.5
 
     async def on_init(self) -> None:
         await super().on_init()
@@ -174,96 +181,176 @@ class HeaterDevice(Device):
         minutes = min(self.BOOST_MINUTES_MAX, minutes)
         return int(round(minutes / 30) * 30)
 
-    async def _send_boost(self, minutes: int | None = None) -> SetpointResponse:
+    async def _put_setpoint(
+        self, mode: OperationMode, set_point: float | int
+    ) -> tuple[Dict[str, Any], SetpointResponse]:
+        # Bypass client.set_temperature_and_mode so the raw response dict is
+        # observable — the heater sometimes echoes a body without
+        # Operative_Mode / Set_Point and we need the raw keys to diagnose it.
         assert self._client is not None
-        if minutes is None:
-            minutes = self.BOOST_MINUTES_DEFAULT
-        minutes = max(self.BOOST_MINUTES_MIN, min(self.BOOST_MINUTES_MAX, int(minutes)))
-        info = await self._client.get_info()
+        raw_info = await self._client._request("GET", "info")
+        info = Info.from_dict(raw_info) if isinstance(raw_info, dict) else Info()
+        if not info.client_id:
+            # The heater sometimes answers /info with just {"Error_Message": ...}
+            # (seen when it's in some dormant/error state). A PUT /setpoint
+            # without a valid Client_ID is silently dropped by the firmware —
+            # fail loudly instead so the retry / notification path can surface it.
+            self.error(f"/info returned no Client_ID; raw={raw_info}")
+            raise StoneConnectError(
+                f"heater /info returned no Client_ID: {raw_info!r}"
+            )
         body = {
             "Client_ID": info.client_id,
-            "Operative_Mode": OperationMode.BOOST.value,
-            "Set_Point": minutes,
+            "Operative_Mode": mode.value,
+            "Set_Point": set_point,
         }
         data = await self._client._request("PUT", "setpoint", body)
-        return SetpointResponse.from_dict(data)
+        self.log(f"PUT /setpoint request={body} response={data}")
+        return data, SetpointResponse.from_dict(data)
 
-    async def _cancel_boost(self) -> SetpointResponse:
-        # The heater has no explicit "end boost" command; drop back to the
-        # default on-mode. Any prior mode set via flow is not preserved — the
-        # user can re-trigger it if needed.
-        return await self._change_mode(self.DEFAULT_ON_MODE)
+    def _state_matches(
+        self,
+        status: Status,
+        requested_mode: OperationMode,
+        requested_set_point: float | int,
+    ) -> bool:
+        if status.operative_mode != requested_mode:
+            return False
+        # BOOST: Set_Point is remaining minutes and decays; any positive value
+        # means boost is running. MANUAL: expect the temperature we asked for.
+        # Other modes: mode match is authoritative — the heater picks its own
+        # Set_Point (preset temp, 0 for power modes, prior value for standby).
+        if requested_mode == OperationMode.BOOST:
+            return status.set_point is not None and status.set_point > 0
+        if requested_mode == OperationMode.MANUAL:
+            return (
+                status.set_point is not None
+                and abs(float(status.set_point) - float(requested_set_point)) < 0.5
+            )
+        return True
 
-    async def set_mode(self, mode: OperationMode) -> SetpointResponse:
-        """Send an operation-mode change. Used by the driver's flow action."""
-        return await self._change_mode(mode)
-
-    async def _change_mode(self, mode: OperationMode) -> SetpointResponse:
-        # Never route mode changes through client.set_operation_mode() for
-        # non-preset modes: that helper reads the heater's current Set_Point
-        # to reuse as a temperature, and during BOOST Set_Point is the
-        # remaining timer in minutes (e.g. 86) — which then fails the client's
-        # 0-30°C temperature validation. Instead, source a safe temperature
-        # from our target_temperature capability, which the poll loop
-        # deliberately leaves at the pre-boost value while boost is running.
-        # Preset modes (Comfort/Eco/Antifreeze) go via the client so we honor
-        # the heater's configured preset setpoints; power modes (High/Medium/
-        # Low) don't use the setpoint at all.
+    async def _write_and_verify(
+        self, mode: OperationMode, set_point: float | int
+    ) -> None:
+        """Send a PUT /setpoint, poll /status to confirm the heater actually
+        applied it, retry once on divergence, and post a timeline notification
+        with the observed state."""
         assert self._client is not None
-        if mode.is_preset_mode():
-            return await self._client.set_operation_mode(mode)
-        current_temp = self.get_capability_value("target_temperature")
-        temp = float(current_temp) if current_temp is not None else 20.0
-        return await self._client.set_temperature_and_mode(temp, mode)
+        await self._put_setpoint(mode, set_point)
+        await asyncio.sleep(self.POST_WRITE_POLL_DELAY_S)
+        status = await self._client.get_status()
+        retried = False
+        if not self._state_matches(status, mode, set_point):
+            observed_mode = (
+                status.operative_mode.value if status.operative_mode else "?"
+            )
+            self.log(
+                f"observed {observed_mode}/{status.set_point} did not match "
+                f"requested {mode.value}/{set_point}; retrying once"
+            )
+            await self._put_setpoint(mode, set_point)
+            await asyncio.sleep(self.POST_WRITE_POLL_DELAY_S)
+            status = await self._client.get_status()
+            retried = True
+        await self._notify_state(mode, set_point, status, retried)
 
-    async def _notify_setpoint_echo(self, response: SetpointResponse) -> None:
-        mode = response.operative_mode.value if response.operative_mode else "?"
-        set_point = response.set_point if response.set_point is not None else "?"
+    async def _notify_state(
+        self,
+        requested_mode: OperationMode,
+        requested_set_point: float | int,
+        observed: Status,
+        retried: bool,
+    ) -> None:
+        obs_mode = observed.operative_mode.value if observed.operative_mode else "?"
+        obs_sp = observed.set_point if observed.set_point is not None else "?"
+        matched = self._state_matches(observed, requested_mode, requested_set_point)
+        suffix = ""
+        if retried and matched:
+            suffix = " _(retried)_"
+        elif not matched:
+            suffix = " _(mismatch)_"
         message = (
-            f"**{self.get_name()}** ack: mode=**{mode}**, Set_Point=**{set_point}**"
+            f"**{self.get_name()}** wrote **{requested_mode.value}**/"
+            f"**{requested_set_point}** → observed **{obs_mode}**/"
+            f"**{obs_sp}**{suffix}"
         )
         try:
             await self.homey.notifications.create_notification(message)
         except Exception as e:
             self.error(f"failed to post timeline notification: {e}")
 
+    async def _send_boost(self, minutes: int | None = None) -> None:
+        if minutes is None:
+            minutes = self.BOOST_MINUTES_DEFAULT
+        minutes = max(self.BOOST_MINUTES_MIN, min(self.BOOST_MINUTES_MAX, int(minutes)))
+        await self._write_and_verify(OperationMode.BOOST, minutes)
+
+    async def _cancel_boost(self) -> None:
+        # The heater has no explicit "end boost" command; drop back to the
+        # default on-mode. Any prior mode set via flow is not preserved — the
+        # user can re-trigger it if needed.
+        await self._change_mode(self.DEFAULT_ON_MODE)
+
+    async def set_mode(self, mode: OperationMode) -> None:
+        """Send an operation-mode change. Used by the driver's flow action."""
+        await self._change_mode(mode)
+
+    async def _change_mode(self, mode: OperationMode) -> None:
+        # Compute the Set_Point the heater expects for each mode family, then
+        # let _write_and_verify do the write+confirm+retry. We avoid the
+        # client's set_operation_mode / set_temperature_and_mode wrappers
+        # because they read Set_Point from the heater to reuse as a
+        # temperature — during BOOST that value is a timer in minutes (e.g.
+        # 86) and fails the client's 0-30°C validation. Preset modes source
+        # their fixed setpoint from Info; power modes ignore Set_Point (send
+        # 0); MANUAL/STANDBY/etc. reuse our target_temperature capability,
+        # which the poll loop leaves at the pre-boost value while boost runs.
+        assert self._client is not None
+        if mode.is_power_mode():
+            set_point: float | int = 0
+        elif mode.is_preset_mode():
+            info = await self._client.get_info()
+            preset_temp = mode.get_preset_setpoint(info)
+            if preset_temp is None:
+                raise ValueError(f"No preset setpoint on device for {mode.value}")
+            set_point = preset_temp
+        else:
+            current_temp = self.get_capability_value("target_temperature")
+            set_point = float(current_temp) if current_temp is not None else 20.0
+        await self._write_and_verify(mode, set_point)
+
     async def _on_onoff(
         self, value: bool, opts: Dict[str, Any] | None = None
     ) -> None:
         mode = self.DEFAULT_ON_MODE if value else OperationMode.STANDBY
-        response = await self._change_mode(mode)
+        await self._change_mode(mode)
         if not value and self.get_capability_value("boost_duration"):
             await self.set_capability_value("boost_duration", 0)
-        await self._notify_setpoint_echo(response)
 
     async def _on_target_temperature(
         self, value: float, opts: Dict[str, Any] | None = None
     ) -> None:
         # Setting a temperature only makes sense in MANUAL — the presets have
         # their own fixed setpoints on the heater.
-        assert self._client is not None
         try:
-            response = await self._client.set_temperature_and_mode(
-                value, self.DEFAULT_ON_MODE
-            )
+            StoneConnectHeater._validate_temperature(value)
         except StoneConnectValidationError as e:
             raise ValueError(str(e))
+        await self._write_and_verify(self.DEFAULT_ON_MODE, value)
         # Sending any non-BOOST mode ends the boost timer on the heater; snap
         # the slider back to 0 now so the UI matches without waiting for the
         # next /status poll.
         if self.get_capability_value("boost_duration"):
             await self.set_capability_value("boost_duration", 0)
-        await self._notify_setpoint_echo(response)
 
     async def _on_boost_duration(
         self, value: float, opts: Dict[str, Any] | None = None
     ) -> None:
         minutes = int(value)
         if minutes < self.BOOST_MINUTES_MIN:
-            response = await self._cancel_boost()
+            await self._cancel_boost()
         else:
-            response = await self._send_boost(minutes)
-        await self._notify_setpoint_echo(response)
+            await self._send_boost(minutes)
 
 
 homey_export = HeaterDevice
