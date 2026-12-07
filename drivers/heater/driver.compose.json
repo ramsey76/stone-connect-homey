@@ -7,7 +7,8 @@
     "boost_duration",
     "measure_power",
     "meter_power",
-    "alarm_generic"
+    "alarm_generic",
+    "alarm_offline"
   ],
   "capabilitiesOptions": {
     "target_temperature": {

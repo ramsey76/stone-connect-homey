@@ -7,5 +7,8 @@
   },
   "1.1.1": {
     "en": "Updated app icon and store images to depict the actual Stone Connect towel radiator."
+  },
+  "1.2.0": {
+    "en": "Added an Offline alarm that fires when the heater stops responding on the network, so Flows can react to Wi-Fi drop-offs. The device is also marked unavailable in Homey until it comes back."
   }
 }

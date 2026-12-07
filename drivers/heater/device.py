@@ -51,12 +51,18 @@ class HeaterDevice(Device):
     # a slow apply settle before we call it a mismatch and retry.
     POST_WRITE_POLL_DELAY_S = 0.5
 
+    # Consecutive /status failures before alarm_offline fires and the device is
+    # marked unavailable. The firmware is known to drop off Wi-Fi periodically
+    # (see README) and a single blip shouldn't flap the alarm.
+    OFFLINE_THRESHOLD_FAILURES = 2
+
     async def on_init(self) -> None:
         await super().on_init()
 
         self._client: StoneConnectHeater | None = None
         self._poll_task: asyncio.Task | None = None
         self._supports_power: bool = False
+        self._consecutive_failures: int = 0
 
         await self._migrate_capabilities()
 
@@ -82,6 +88,10 @@ class HeaterDevice(Device):
             await self.set_capability_value("boost_duration", 0)
         if self.has_capability("power_boost"):
             await self.remove_capability("power_boost")
+        # v1.2.0 added alarm_offline to surface Wi-Fi drop-offs.
+        if not self.has_capability("alarm_offline"):
+            await self.add_capability("alarm_offline")
+            await self.set_capability_value("alarm_offline", False)
 
     async def on_uninit(self) -> None:
         if self._poll_task is not None:
@@ -126,13 +136,42 @@ class HeaterDevice(Device):
         while True:
             try:
                 await self._refresh()
+                await self._mark_online()
             except asyncio.CancelledError:
                 raise
             except StoneConnectError as e:
                 self.error(f"poll failed: {e}")
+                await self._mark_failure(e)
             except Exception as e:
                 self.error(f"unexpected poll error: {e}")
+                await self._mark_failure(e)
             await asyncio.sleep(self._poll_interval())
+
+    async def _mark_failure(self, error: Exception) -> None:
+        self._consecutive_failures += 1
+        if self._consecutive_failures < self.OFFLINE_THRESHOLD_FAILURES:
+            return
+        try:
+            if self.has_capability("alarm_offline") and not self.get_capability_value(
+                "alarm_offline"
+            ):
+                await self.set_capability_value("alarm_offline", True)
+            await self.set_unavailable(f"Heater unreachable: {error}")
+        except Exception as e:
+            self.error(f"failed to mark unavailable: {e}")
+
+    async def _mark_online(self) -> None:
+        was_offline = self._consecutive_failures >= self.OFFLINE_THRESHOLD_FAILURES
+        self._consecutive_failures = 0
+        try:
+            if self.has_capability("alarm_offline") and self.get_capability_value(
+                "alarm_offline"
+            ):
+                await self.set_capability_value("alarm_offline", False)
+            if was_offline:
+                await self.set_available()
+        except Exception as e:
+            self.error(f"failed to mark available: {e}")
 
     async def _refresh(self) -> None:
         assert self._client is not None

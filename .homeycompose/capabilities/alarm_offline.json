@@ -1,0 +1,9 @@
+{
+  "type": "boolean",
+  "title": { "en": "Offline" },
+  "desc": { "en": "The heater is unreachable on the network." },
+  "uiComponent": "sensor",
+  "getable": true,
+  "setable": false,
+  "insights": true
+}
