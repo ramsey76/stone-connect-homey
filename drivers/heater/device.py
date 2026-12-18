@@ -152,11 +152,28 @@ class HeaterDevice(Device):
         if self._consecutive_failures < self.OFFLINE_THRESHOLD_FAILURES:
             return
         try:
-            if self.has_capability("alarm_offline") and not self.get_capability_value(
-                "alarm_offline"
-            ):
+            just_went_offline = (
+                self.has_capability("alarm_offline")
+                and not self.get_capability_value("alarm_offline")
+            )
+            if just_went_offline:
                 await self.set_capability_value("alarm_offline", True)
             await self.set_unavailable(f"Heater unreachable: {error}")
+            if just_went_offline:
+                message = (
+                    f"**{self.get_name()}** is unreachable: {error}"
+                )
+                try:
+                    await self.homey.notifications.create_notification(message)
+                except Exception as e:
+                    self.error(f"failed to post offline notification: {e}")
+                try:
+                    card = self.homey.flow.get_device_trigger_card(
+                        "WarningRadiator"
+                    )
+                    await card.trigger(self, {"reason": str(error)}, {})
+                except Exception as e:
+                    self.error(f"failed to fire WarningRadiator trigger: {e}")
         except Exception as e:
             self.error(f"failed to mark unavailable: {e}")
 

@@ -1,4 +1,20 @@
 {
+  "triggers": [
+    {
+      "id": "WarningRadiator",
+      "title": { "en": "Radiator is offline" },
+      "titleFormatted": { "en": "Radiator went offline" },
+      "hint": { "en": "Fires when the heater has failed to answer its status poll enough times in a row to be marked offline." },
+      "tokens": [
+        {
+          "name": "reason",
+          "type": "string",
+          "title": { "en": "Reason" },
+          "example": { "en": "Connection refused" }
+        }
+      ]
+    }
+  ],
   "actions": [
     {
       "id": "activate_boost",
